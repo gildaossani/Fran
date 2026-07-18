@@ -55,6 +55,7 @@
   .tag-spesa { background: var(--green-bg); color: var(--green); }
   .tag-restituito { background: var(--green-bg); color: var(--green); }
   .tag-mamma { background: #FEF3E2; color: #7A4F10; }
+  .tag-mammaconto { background: #EDE9FE; color: #5B21B6; }
   .tag-init { background: var(--bg); color: var(--text-muted); }
   .log-amount { font-family: var(--mono); font-size: 13px; font-weight: 500; white-space: nowrap; }
   .log-amount.pos { color: var(--green); } .log-amount.neg { color: var(--red); } .log-amount.neu { color: var(--text-muted); }
@@ -77,6 +78,7 @@
   <div class="tabs">
     <button class="tab active" onclick="showTab('debito')">debito</button>
     <button class="tab" onclick="showTab('mamma')">fondo mamma</button>
+    <button class="tab" onclick="showTab('mammaconto')">mamma</button>
     <button class="tab" onclick="showTab('storico')">storico</button>
   </div>
 
@@ -143,6 +145,25 @@
     </div>
   </div>
 
+  <div class="panel" id="panel-mammaconto">
+    <div class="card">
+      <div class="card-label">totale da rendicontare</div>
+      <div class="big-num" id="mammaconto-tot">€0,00</div>
+      <div class="progress-note">tutto quello che hai speso/versato per mamma, da confrontare con il totale di tuo fratello</div>
+    </div>
+    <div class="card">
+      <div class="card-label">aggiungi movimento</div>
+      <div class="field-group">
+        <input type="date" id="mc-data">
+        <div class="field-row">
+          <input type="number" id="mc-amount" placeholder="importo €" min="0" step="0.01">
+          <input type="text" id="mc-desc" placeholder="nota" style="flex:1.5">
+        </div>
+        <button class="primary" onclick="addMovimentoMamma()">aggiungi</button>
+      </div>
+    </div>
+  </div>
+
   <div class="panel" id="panel-storico">
     <div class="card">
       <div class="card-label">tutti i movimenti</div>
@@ -197,9 +218,13 @@ async function saveConfig() {
   else setStatus('salvato ✓', 'ok');
 }
 
-async function addLog(tipo, descrizione, delta) {
-  const { error } = await sb.from('rimborso_log').insert({ data: today(), tipo, descrizione, delta });
+async function addLog(tipo, descrizione, delta, dataStr) {
+  const { error } = await sb.from('rimborso_log').insert({ data: dataStr || today(), tipo, descrizione, delta });
   if (!error) loadLogs();
+}
+function formatDateInput(v) {
+  const [y, m, d] = v.split('-');
+  return d + '/' + m + '/' + y.slice(2);
 }
 
 function render() {
@@ -215,6 +240,8 @@ function render() {
   document.getElementById('fondo-tot').textContent = fmt(S.fondo_tot);
   const mesi = logs.filter(l => l.tipo === 'mamma').length;
   document.getElementById('fondo-mesi').textContent = mesi;
+  const mammaContoTot = logs.filter(l => l.tipo === 'mamma_conto').reduce((s, l) => s + parseFloat(l.delta || 0), 0);
+  document.getElementById('mammaconto-tot').textContent = fmt(mammaContoTot);
 }
 
 function renderLog() {
@@ -225,6 +252,7 @@ function renderLog() {
     spesa: ['tag-spesa', 'spesa per lei'],
     restituito: ['tag-restituito', 'restituito'],
     mamma: ['tag-mamma', 'fondo mamma'],
+    mamma_conto: ['tag-mammaconto', 'mamma'],
     init: ['tag-init', 'debito iniziale']
   };
   el.innerHTML = logs.map(l => {
@@ -294,6 +322,19 @@ async function addVersamento() {
   render();
 }
 
+async function addMovimentoMamma() {
+  const dataVal = document.getElementById('mc-data').value;
+  const amt = parseFloat(document.getElementById('mc-amount').value);
+  const nota = document.getElementById('mc-desc').value.trim();
+  if (isNaN(amt) || amt <= 0) { alert('importo non valido'); return; }
+  const dataStr = dataVal ? formatDateInput(dataVal) : today();
+  await addLog('mamma_conto', nota || 'movimento mamma', amt, dataStr);
+  document.getElementById('mc-amount').value = '';
+  document.getElementById('mc-desc').value = '';
+  document.getElementById('mc-data').value = '';
+  render();
+}
+
 async function delLog(id) {
   if (!confirm('Eliminare questo movimento?')) return;
   const log = logs.find(l => l.id === id);
@@ -308,7 +349,7 @@ async function delLog(id) {
 }
 
 function showTab(name) {
-  document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', ['debito','mamma','storico'][i] === name));
+  document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', ['debito','mamma','mammaconto','storico'][i] === name));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
 }
 
