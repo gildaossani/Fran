@@ -206,6 +206,7 @@ async function loadConfig() {
   const { data, error } = await sb.from('rimborso_config').select('*').eq('id', 1).single();
   if (error) { setStatus('errore connessione', 'err'); return; }
   S = data;
+  if (logs.length) ricalcola();
   setStatus('sincronizzato ✓', 'ok');
   render();
 }
@@ -214,23 +215,39 @@ async function loadLogs() {
   const { data, error } = await sb.from('rimborso_log').select('*').order('created_at', { ascending: false });
   if (error) return;
   logs = data;
+  ricalcola();
   renderLog();
 }
 
-async function saveConfig() {
-  const { error } = await sb.from('rimborso_config').update({
-    debito_iniziale: S.debito_iniziale,
-    debito_residuo: S.debito_residuo,
-    quota_mensile: S.quota_mensile,
-    fondo_tot: S.fondo_tot
-  }).eq('id', 1);
+// I saldi (debito residuo e fondo) si ricalcolano sempre dai movimenti:
+// cosi' un dispositivo con dati vecchi in memoria non puo' piu' sovrascriverli.
+function ricalcola() {
+  let lastInit = null;
+  logs.forEach(l => { if (l.tipo === 'init' && (!lastInit || l.created_at > lastInit)) lastInit = l.created_at; });
+  const restituito = logs
+    .filter(l => (l.tipo === 'spesa' || l.tipo === 'restituito') && (!lastInit || l.created_at >= lastInit))
+    .reduce((s, l) => s + Math.abs(parseFloat(l.delta || 0)), 0);
+  S.debito_residuo = Math.max(0, Math.round((S.debito_iniziale - restituito) * 100) / 100);
+  S.fondo_tot = Math.round(logs
+    .filter(l => l.tipo === 'mamma' || l.tipo === 'mamma_uscita')
+    .reduce((s, l) => s + parseFloat(l.delta || 0), 0) * 100) / 100;
+}
+
+async function saveConfig(campi) {
+  ricalcola();
+  const upd = { debito_residuo: S.debito_residuo, fondo_tot: S.fondo_tot };
+  (campi || []).forEach(k => { upd[k] = S[k]; });
+  const { error } = await sb.from('rimborso_config').update(upd).eq('id', 1);
   if (error) setStatus('errore salvataggio', 'err');
   else setStatus('salvato ✓', 'ok');
 }
 
 async function addLog(tipo, descrizione, delta, dataStr) {
   const { error } = await sb.from('rimborso_log').insert({ data: dataStr || today(), tipo, descrizione, delta });
-  if (!error) loadLogs();
+  if (error) { setStatus('errore salvataggio', 'err'); alert('Movimento NON salvato, riprova.'); return false; }
+  await loadLogs();
+  await saveConfig();
+  return true;
 }
 function formatDateInput(v) {
   const [y, m, d] = v.split('-');
@@ -291,9 +308,11 @@ function logRow(l) {
 async function setDebito() {
   const v = parseFloat(document.getElementById('debito-init').value);
   if (isNaN(v) || v < 0) { alert('importo non valido'); return; }
-  S.debito_iniziale = v; S.debito_residuo = v;
-  await saveConfig();
+  if (!confirm('Reimpostare il debito a ' + fmt(v) + '? Le spese registrate finora non verranno piu\' contate nel residuo.')) return;
+  await loadConfig();
+  S.debito_iniziale = v;
   await addLog('init', 'debito iniziale impostato: ' + fmt(v), 0);
+  await saveConfig(['debito_iniziale']);
   document.getElementById('debito-init').value = '';
   render();
 }
@@ -304,14 +323,7 @@ async function addMovimento() {
   const nota = document.getElementById('mov-desc').value.trim();
   if (isNaN(amt) || amt <= 0) { alert('importo non valido'); return; }
   let desc = nota || (tipo === 'risparmio' ? 'messo da parte' : tipo === 'spesa' ? 'spesa per sorella' : 'restituito');
-  let delta = 0;
-  if (tipo === 'spesa' || tipo === 'restituito') {
-    S.debito_residuo = Math.max(0, S.debito_residuo - amt);
-    delta = -amt;
-  } else {
-    delta = amt;
-  }
-  await saveConfig();
+  const delta = (tipo === 'spesa' || tipo === 'restituito') ? -amt : amt;
   await addLog(tipo, desc, delta);
   document.getElementById('mov-amount').value = '';
   document.getElementById('mov-desc').value = '';
@@ -322,7 +334,7 @@ async function setQuota() {
   const v = parseFloat(document.getElementById('quota-input').value);
   if (isNaN(v) || v < 0) { alert('importo non valido'); return; }
   S.quota_mensile = v;
-  await saveConfig();
+  await saveConfig(['quota_mensile']);
   document.getElementById('quota-input').value = '';
   render();
 }
@@ -340,15 +352,8 @@ async function addVersamento() {
   const amt = extra ? parseFloat(extra) : (usc ? NaN : S.quota_mensile);
   if (isNaN(amt) || amt <= 0) { alert('importo non valido'); return; }
   const dataStr = dataVal ? formatDateInput(dataVal) : today();
-  if (usc) {
-    S.fondo_tot -= amt;
-    await saveConfig();
-    await addLog('mamma_uscita', nota || 'uscita dal fondo', -amt, dataStr);
-  } else {
-    S.fondo_tot += amt;
-    await saveConfig();
-    await addLog('mamma', nota || 'versamento nel fondo', amt, dataStr);
-  }
+  if (usc) await addLog('mamma_uscita', nota || 'uscita dal fondo', -amt, dataStr);
+  else await addLog('mamma', nota || 'versamento nel fondo', amt, dataStr);
   document.getElementById('vers-extra').value = '';
   document.getElementById('vers-nota').value = '';
   document.getElementById('vers-data').value = '';
@@ -372,14 +377,10 @@ async function delLog(id) {
   if (!confirm('Eliminare questo movimento?')) return;
   const log = logs.find(l => l.id === id);
   if (!log) return;
-  const d = parseFloat(log.delta);
-  if (log.tipo === 'spesa' || log.tipo === 'restituito') S.debito_residuo = Math.min(S.debito_iniziale, S.debito_residuo + Math.abs(d));
-  if (log.tipo === 'mamma') S.fondo_tot -= Math.abs(d);
-  if (log.tipo === 'mamma_uscita') S.fondo_tot += Math.abs(d);
-  await sb.from('rimborso_log').delete().eq('id', id);
+  const { error } = await sb.from('rimborso_log').delete().eq('id', id);
+  if (error) { setStatus('errore eliminazione', 'err'); return; }
+  await loadLogs();
   await saveConfig();
-  loadLogs();
-  render();
 }
 
 function showTab(name) {
@@ -391,6 +392,9 @@ async function init() {
   await loadConfig();
   await loadLogs();
 }
+// Quando riapri l'app (telefono o altra scheda) ricarica i dati aggiornati
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') init(); });
+window.addEventListener('focus', () => init());
 
 init();
 </script>
